@@ -73,6 +73,19 @@ class is_login_required(object):
             return func
         return self.decorator(func)
 
+def _grpc_error_msg(e):
+    error = str(e)
+    details_index = error.find('details =') + 11
+    debug_error_index = error.find('debug_error_string =') - 3
+    if details_index > 10 and debug_error_index > details_index:
+        return error[details_index:debug_error_index]
+    return error
+
+@is_login_required(login_required(login_url='/lndg-admin/login/?next=/ui/'), settings.LOGIN_REQUIRED)
+def ui(request):
+    """New core UI (Phase 1). Old UI remains untouched as fallback."""
+    return render(request, 'ui.html')
+
 @is_login_required(login_required(login_url='/lndg-admin/login/?next=/'), settings.LOGIN_REQUIRED)
 def home(request):
     if request.method != 'GET':
@@ -3079,19 +3092,18 @@ def close_channel(request):
 @is_login_required(permission_classes([IsAuthenticated]), settings.LOGIN_REQUIRED)
 def add_invoice(request):
     serializer = AddInvoiceSerializer(data=request.data)
-    if serializer.is_valid() and serializer.validated_data['value'] >= 0:
-        try:
-            stub = lnrpc.LightningStub(lnd_connect())
-            response = stub.AddInvoice(ln.Invoice(value=serializer.validated_data['value']))
-            return Response({'message': 'Invoice created!', 'data':str(response.payment_request)})
-        except Exception as e:
-            error = str(e)
-            details_index = error.find('details =') + 11
-            debug_error_index = error.find('debug_error_string =') - 3
-            error_msg = error[details_index:debug_error_index]
-            return Response({'error': 'Invoice creation failed! Error: ' + error_msg})
-    else:
-        return Response({'error': 'Invalid request!'})
+    if not serializer.is_valid():
+        return Response({'error': 'Invalid request!', 'details': serializer.errors}, status=400)
+    try:
+        stub = lnrpc.LightningStub(lnd_connect())
+        response = stub.AddInvoice(ln.Invoice(
+            value=serializer.validated_data['value'],
+            expiry=serializer.validated_data['expiry'],
+            memo=serializer.validated_data['memo']))
+        return Response({'message': 'Invoice created!', 'data': str(response.payment_request),
+                         'expiry': serializer.validated_data['expiry']})
+    except Exception as e:
+        return Response({'error': 'Invoice creation failed! Error: ' + _grpc_error_msg(e)}, status=502)
 
 def get_new_address(stub, legacy=False):
     version = stub.GetInfo(ln.GetInfoRequest()).version
@@ -3337,79 +3349,115 @@ def bump_fee(request):
     else:
         return Response({'error': 'Invalid request!'})
 
+def _apply_chan_policy(db_channel, data):
+    """Apply validated policy fields to one channel via LND, then persist.
+    Returns dict of applied fields. Raises on LND failure (nothing persisted
+    for fields in the failed call)."""
+    channel_point = point(db_channel)
+    result = {}
+    policy_fields = ('base_fee', 'fee_rate', 'cltv', 'min_htlc', 'max_htlc',
+                     'inbound_base_fee', 'inbound_fee_rate')
+    if any(data.get(f) is not None for f in policy_fields):
+        stub = lnrpc.LightningStub(lnd_connect())
+        kwargs = {
+            'chan_point': channel_point,
+            'base_fee_msat': data['base_fee'] if data.get('base_fee') is not None else db_channel.local_base_fee,
+            'fee_rate': (data['fee_rate'] / 1000000) if data.get('fee_rate') is not None else (db_channel.local_fee_rate / 1000000),
+            'time_lock_delta': data['cltv'] if data.get('cltv') is not None else db_channel.local_cltv,
+            'min_htlc_msat_specified': True,
+            'min_htlc_msat': int(data['min_htlc'] * 1000) if data.get('min_htlc') is not None else db_channel.local_min_htlc_msat,
+            'max_htlc_msat': int(data['max_htlc'] * 1000) if data.get('max_htlc') is not None else db_channel.local_max_htlc_msat,
+        }
+        if data.get('inbound_base_fee') is not None or data.get('inbound_fee_rate') is not None:
+            version = stub.GetInfo(ln.GetInfoRequest()).version
+            if float(version[:4]) < 0.18:
+                raise ValueError('LND version too low to set inbound fees, update to v0.18+')
+            inbound_base = data['inbound_base_fee'] if data.get('inbound_base_fee') is not None else db_channel.local_inbound_base_fee
+            inbound_rate = data['inbound_fee_rate'] if data.get('inbound_fee_rate') is not None else db_channel.local_inbound_fee_rate
+            kwargs['inbound_fee'] = ln.InboundFee(
+                base_fee_msat=inbound_base or 0, fee_rate_ppm=inbound_rate or 0)
+        stub.UpdateChannelPolicy(ln.PolicyUpdateRequest(**kwargs))
+        # LND accepted: now persist exactly what was applied.
+        if data.get('base_fee') is not None:
+            db_channel.local_base_fee = data['base_fee']
+            result['base_fee'] = data['base_fee']
+        if data.get('fee_rate') is not None:
+            old_fee_rate = db_channel.local_fee_rate
+            db_channel.local_fee_rate = data['fee_rate']
+            db_channel.fees_updated = datetime.now()
+            result['fee_rate'] = data['fee_rate']
+            Autofees(chan_id=db_channel.chan_id, peer_alias=db_channel.alias,
+                     setting='Manual', old_value=old_fee_rate,
+                     new_value=db_channel.local_fee_rate).save()
+        if data.get('inbound_base_fee') is not None:
+            db_channel.local_inbound_base_fee = data['inbound_base_fee']
+            result['inbound_base_fee'] = data['inbound_base_fee']
+        if data.get('inbound_fee_rate') is not None:
+            db_channel.local_inbound_fee_rate = data['inbound_fee_rate']
+            result['inbound_fee_rate'] = data['inbound_fee_rate']
+        if data.get('cltv') is not None:
+            db_channel.local_cltv = data['cltv']
+            result['cltv'] = data['cltv']
+        if data.get('min_htlc') is not None:
+            db_channel.local_min_htlc_msat = int(data['min_htlc'] * 1000)
+            result['min_htlc'] = data['min_htlc']
+        if data.get('max_htlc') is not None:
+            db_channel.local_max_htlc_msat = int(data['max_htlc'] * 1000)
+            result['max_htlc'] = data['max_htlc']
+        db_channel.save()
+    if data.get('disabled') is not None:
+        stub = lnrouter.RouterStub(lnd_connect())
+        action = 0 if data['disabled'] == 0 else 1
+        stub.UpdateChanStatus(lnr.UpdateChanStatusRequest(chan_point=channel_point, action=action))
+        db_channel.local_disabled = bool(data['disabled'])
+        db_channel.save()
+        result['disabled'] = data['disabled']
+    return result
+
 @api_view(['POST'])
 @is_login_required(permission_classes([IsAuthenticated]), settings.LOGIN_REQUIRED)
 def chan_policy(request):
     serializer = UpdateChanPolicy(data=request.data)
-    if serializer.is_valid() and Channels.objects.filter(chan_id=serializer.validated_data['chan_id']).exists():
-        chan_id = serializer.validated_data['chan_id']
+    if not serializer.is_valid():
+        return Response({'error': 'Invalid request!', 'details': serializer.errors}, status=400)
+    chan_id = serializer.validated_data['chan_id']
+    if not Channels.objects.filter(chan_id=chan_id).exists():
+        return Response({'error': 'Channel not found: ' + str(chan_id)}, status=404)
+    db_channel = Channels.objects.get(chan_id=chan_id)
+    try:
+        result = _apply_chan_policy(db_channel, serializer.validated_data)
+    except ValueError as e:
+        return Response({'error': str(e)}, status=400)
+    except Exception as e:
+        return Response({'error': 'Channel policy update failed! Error: ' + _grpc_error_msg(e)}, status=502)
+    result['chan_id'] = chan_id
+    return Response(result)
+
+@api_view(['POST'])
+@is_login_required(permission_classes([IsAuthenticated]), settings.LOGIN_REQUIRED)
+def chan_policy_bulk(request):
+    """Apply the same policy fields to many channels. Always reports
+    per-channel success/failure; partial success is explicit, never hidden."""
+    serializer = BulkChanPolicy(data=request.data)
+    if not serializer.is_valid():
+        return Response({'error': 'Invalid request!', 'details': serializer.errors}, status=400)
+    data = serializer.validated_data
+    results = []
+    for chan_id in data['chan_ids']:
+        if not Channels.objects.filter(chan_id=chan_id).exists():
+            results.append({'chan_id': chan_id, 'ok': False, 'error': 'Channel not found'})
+            continue
         db_channel = Channels.objects.get(chan_id=chan_id)
-        channel_point = point(db_channel)
-        return_response = {}
         try:
-            if serializer.validated_data['base_fee'] is not None or serializer.validated_data['fee_rate'] is not None or serializer.validated_data['cltv'] is not None or serializer.validated_data['min_htlc'] is not None or serializer.validated_data['max_htlc'] is not None or serializer.validated_data['inbound_base_fee'] is not None or serializer.validated_data['inbound_fee_rate'] is not None:
-                base_fee_msat = serializer.validated_data['base_fee'] if serializer.validated_data['base_fee'] is not None else db_channel.local_base_fee
-                fee_rate = (serializer.validated_data['fee_rate']/1000000) if serializer.validated_data['fee_rate'] is not None else (db_channel.local_fee_rate/1000000)
-                inbound_base_fee_msat = serializer.validated_data['inbound_base_fee'] if serializer.validated_data['inbound_base_fee'] is not None else db_channel.local_inbound_base_fee
-                inbound_fee_rate = serializer.validated_data['inbound_fee_rate'] if serializer.validated_data['inbound_fee_rate'] is not None else db_channel.local_inbound_fee_rate
-                time_lock_delta = serializer.validated_data['cltv'] if serializer.validated_data['cltv'] is not None else db_channel.local_cltv
-                min_htlc_msat = int(serializer.validated_data['min_htlc']*1000) if serializer.validated_data['min_htlc'] is not None else db_channel.local_min_htlc_msat
-                max_htlc_msat = int(serializer.validated_data['max_htlc']*1000) if serializer.validated_data['max_htlc'] is not None else db_channel.local_max_htlc_msat
-                stub = lnrpc.LightningStub(lnd_connect())
-                version = stub.GetInfo(ln.GetInfoRequest()).version
-                kwargs = {'chan_point':channel_point, 'base_fee_msat':base_fee_msat, 'fee_rate':fee_rate, 'time_lock_delta':time_lock_delta, 'min_htlc_msat_specified':True, 'min_htlc_msat':min_htlc_msat, 'max_htlc_msat':max_htlc_msat}
-                if serializer.validated_data['inbound_base_fee'] is not None or serializer.validated_data['inbound_fee_rate'] is not None:
-                    if float(version[:4]) >= 0.18:
-                        kwargs['inbound_fee'] = ln.InboundFee(base_fee_msat = inbound_base_fee_msat if inbound_base_fee_msat else 0, fee_rate_ppm = inbound_fee_rate if inbound_fee_rate else 0)
-                    else:
-                        return Response({'error': f'LND version too low to set inbound fees, update to v0.18+'})
-                stub.UpdateChannelPolicy(ln.PolicyUpdateRequest(**kwargs))
-                if serializer.validated_data['base_fee'] is not None:
-                    db_channel.local_base_fee = serializer.validated_data['base_fee']
-                    db_channel.save()
-                    return_response['base_fee'] = serializer.validated_data['base_fee']
-                if serializer.validated_data['fee_rate'] is not None:
-                    old_fee_rate = db_channel.local_fee_rate
-                    db_channel.local_fee_rate = serializer.validated_data['fee_rate']
-                    db_channel.fees_updated = datetime.now()
-                    db_channel.save()
-                    return_response['fee_rate'] = serializer.validated_data['fee_rate']
-                    Autofees(chan_id=db_channel.chan_id, peer_alias=db_channel.alias, setting=(f"Manual"), old_value=old_fee_rate, new_value=db_channel.local_fee_rate).save()
-                if serializer.validated_data['inbound_base_fee'] is not None:
-                    db_channel.local_inbound_base_fee = serializer.validated_data['inbound_base_fee']
-                    db_channel.save()
-                    return_response['inbound_base_fee'] = serializer.validated_data['inbound_base_fee']
-                if serializer.validated_data['inbound_fee_rate'] is not None:
-                    db_channel.local_inbound_fee_rate = serializer.validated_data['inbound_fee_rate']
-                    db_channel.save()
-                    return_response['inbound_fee_rate'] = serializer.validated_data['inbound_fee_rate']
-                if serializer.validated_data['cltv'] is not None:
-                    db_channel.local_cltv = serializer.validated_data['cltv']
-                    db_channel.save()
-                    return_response['cltv'] = serializer.validated_data['cltv']
-                if serializer.validated_data['min_htlc'] is not None:
-                    db_channel.local_min_htlc_msat = int(serializer.validated_data['min_htlc']*1000)
-                    db_channel.save()
-                    return_response['min_htlc'] = serializer.validated_data['min_htlc']
-                if serializer.validated_data['max_htlc'] is not None:
-                    db_channel.local_max_htlc_msat = int(serializer.validated_data['max_htlc']*1000)
-                    db_channel.save()
-                    return_response['max_htlc'] = serializer.validated_data['max_htlc']
-            if serializer.validated_data['disabled'] is not None:
-                stub = lnrouter.RouterStub(lnd_connect())
-                stub.UpdateChanStatus(lnr.UpdateChanStatusRequest(chan_point=channel_point, action=0)) if serializer.validated_data['disabled'] == 0 else stub.UpdateChanStatus(lnr.UpdateChanStatusRequest(chan_point=channel_point, action=1))
-                db_channel.local_disabled = False if serializer.validated_data['disabled'] == 0 else True
-                db_channel.save()
-                return_response['disabled'] = serializer.validated_data['base_fee']
+            applied = _apply_chan_policy(db_channel, data)
+            results.append({'chan_id': chan_id, 'ok': True, 'applied': applied})
         except Exception as e:
-            error = str(e)
-            details_index = error.find('details =') + 11
-            debug_error_index = error.find('debug_error_string =') - 3
-            error_msg = error[details_index:debug_error_index]
-            return Response({'error': f'Channel policy update failed! Error: {error_msg}'})
-        return Response(return_response)
-    else:
-        return Response({'error': 'Invalid request!'})
+            msg = str(e) if isinstance(e, ValueError) else _grpc_error_msg(e)
+            results.append({'chan_id': chan_id, 'ok': False, 'error': msg})
+    succeeded = sum(1 for r in results if r['ok'])
+    return Response({'results': results, 'succeeded': succeeded,
+                     'failed': len(results) - succeeded})
+
 
 @api_view(['POST'])
 @is_login_required(permission_classes([IsAuthenticated]), settings.LOGIN_REQUIRED)

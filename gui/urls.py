@@ -25,6 +25,7 @@ router.register(r'inboundfeelog', views.InboundFeeLogViewSet)
 
 urlpatterns = [
     path('', views.home, name='home'),
+    path('ui/', views.ui, name='ui'),
     path('route', views.route, name='route'),
     path('routes', views.routes, name='routes'),
     path('peers', views.peers, name='peers'),
@@ -94,6 +95,7 @@ urlpatterns = [
     path('api/bumpfee/', views.bump_fee, name='bump-fee'),
     path('api/chart/', views.chart, name='chart'),
     path('api/chanpolicy/', views.chan_policy, name='chan-policy'),
+    path('api/chanpolicy/bulk/', views.chan_policy_bulk, name='chan-policy-bulk'),
     path('api/broadcast_tx/', views.broadcast_tx, name='broadcast-tx'),
     path('api/node_info/', views.node_info, name='node-info'),
     path('api/createtrade/', views.create_trade, name='create-trade'),

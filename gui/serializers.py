@@ -80,10 +80,10 @@ class ChannelSerializer(serializers.HyperlinkedModelSerializer):
     remote_inbound_base_fee = serializers.ReadOnlyField()
     remote_inbound_fee_rate = serializers.ReadOnlyField()
     opened_in = serializers.SerializerMethodField()
-    ar_max_cost = serializers.IntegerField(required=False)
-    ar_amt_target = serializers.IntegerField(required=False)
-    ar_out_target = serializers.IntegerField(required=False)
-    ar_in_target = serializers.IntegerField(required=False)
+    ar_max_cost = serializers.IntegerField(required=False, min_value=0, max_value=100)
+    ar_amt_target = serializers.IntegerField(required=False, min_value=0, max_value=100000000)
+    ar_out_target = serializers.IntegerField(required=False, min_value=1, max_value=100)
+    ar_in_target = serializers.IntegerField(required=False, min_value=1, max_value=100)
     auto_fees = serializers.BooleanField(required=False)
     class Meta:
         model = Channels
@@ -150,21 +150,51 @@ class SignMessageSerializer(serializers.Serializer):
     message = serializers.CharField(label='message')
 
 class AddInvoiceSerializer(serializers.Serializer):
-    value = serializers.IntegerField(label='value')
+    value = serializers.IntegerField(label='value', min_value=0)
+    # Seconds until expiry. Default 72h so invoices satisfy >48h requirements
+    # (e.g. Magma) without a local patch.
+    expiry = serializers.IntegerField(required=False, default=259200, min_value=60, max_value=2592000)
+    memo = serializers.CharField(required=False, default='', max_length=639, allow_blank=True)
 
 class UpdateAliasSerializer(serializers.Serializer):
     peer_pubkey = serializers.CharField(label='peer_pubkey', max_length=66)
 
-class UpdateChanPolicy(serializers.Serializer):
+class ChanPolicyFields(serializers.Serializer):
+    """Policy fields shared by single and bulk updates. Ranges mirror the
+    limits the templates have always advertised, now enforced server-side."""
+    base_fee = serializers.IntegerField(required=False, default=None, min_value=0, max_value=100000000)
+    fee_rate = serializers.IntegerField(required=False, default=None, min_value=0, max_value=100000)
+    inbound_base_fee = serializers.IntegerField(required=False, default=None, min_value=-100000000, max_value=0)
+    inbound_fee_rate = serializers.IntegerField(required=False, default=None, min_value=-100000, max_value=0)
+    disabled = serializers.IntegerField(required=False, default=None, min_value=0, max_value=1)
+    cltv = serializers.IntegerField(required=False, default=None, min_value=18, max_value=1000)
+    min_htlc = serializers.FloatField(required=False, default=None, min_value=0)
+    max_htlc = serializers.FloatField(required=False, default=None, min_value=0)
+
+    def validate(self, attrs):
+        if all(v is None for v in attrs.values()):
+            raise serializers.ValidationError('No policy fields provided.')
+        return attrs
+
+class UpdateChanPolicy(ChanPolicyFields):
     chan_id = serializers.CharField(max_length=20)
-    base_fee = serializers.IntegerField(required=False, default=None)
-    fee_rate = serializers.IntegerField(required=False, default=None)
-    inbound_base_fee = serializers.IntegerField(required=False, default=None)
-    inbound_fee_rate = serializers.IntegerField(required=False, default=None)
-    disabled = serializers.IntegerField(required=False, default=None)
-    cltv = serializers.IntegerField(required=False, default=None)
-    min_htlc = serializers.FloatField(required=False, default=None)
-    max_htlc = serializers.FloatField(required=False, default=None)
+
+    def validate(self, attrs):
+        fields = {k: v for k, v in attrs.items() if k != 'chan_id'}
+        if all(v is None for v in fields.values()):
+            raise serializers.ValidationError('No policy fields provided.')
+        return attrs
+
+class BulkChanPolicy(ChanPolicyFields):
+    chan_ids = serializers.ListField(
+        child=serializers.CharField(max_length=20),
+        min_length=1, max_length=200)
+
+    def validate(self, attrs):
+        fields = {k: v for k, v in attrs.items() if k != 'chan_ids'}
+        if all(v is None for v in fields.values()):
+            raise serializers.ValidationError('No policy fields provided.')
+        return attrs
 
 class NewAddressSerializer(serializers.Serializer):
     legacy = serializers.BooleanField(required=False, default=False)
