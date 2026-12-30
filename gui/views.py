@@ -75,10 +75,12 @@ class is_login_required(object):
 
 def _grpc_error_msg(e):
     error = str(e)
-    details_index = error.find('details =') + 11
-    debug_error_index = error.find('debug_error_string =') - 3
-    if details_index > 10 and debug_error_index > details_index:
-        return error[details_index:debug_error_index]
+    marker = 'details = '
+    start = error.find(marker)
+    if start >= 0:
+        start += len(marker)
+        end = error.find(' debug_error_string', start)
+        return error[start:end if end > start else None].strip().strip('"')
     return error
 
 @is_login_required(login_required(login_url='/lndg-admin/login/?next=/ui/'), settings.LOGIN_REQUIRED)
