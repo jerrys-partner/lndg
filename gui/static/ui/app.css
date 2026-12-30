@@ -82,7 +82,8 @@ th, td { padding: 8px 10px; text-align: right; border-bottom: 1px solid var(--bo
   white-space: nowrap; font-variant-numeric: tabular-nums; }
 th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em;
   cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--surface); }
-td:first-child, th:first-child { text-align: left; }
+td:first-child, th:first-child, td:nth-child(2), th:nth-child(2) { text-align: left; }
+.muted { overflow-wrap: anywhere; }
 tbody tr:hover { background: var(--surface2); }
 .alias { font-weight: 600; }
 .alias .sub, .muted { color: var(--muted); font-size: 12px; font-weight: 400; }
@@ -168,7 +169,7 @@ td input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accen
     justify-content: space-around; align-items: stretch;
   }
   #main-nav a { display: flex; align-items: center; border: none; border-radius: 0;
-    padding: 0 8px; font-size: 13px; }
+    padding: 0 4px; font-size: 12px; white-space: nowrap; }
   #main-nav a.active { background: none; color: var(--accent); }
 }
 @media (max-width: 639px) {
