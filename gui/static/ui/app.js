@@ -1,4 +1,4 @@
-// LNDg new core UI (Phase 1). Vanilla ES modules, no build chain.
+// LNDg Arc — new core UI (Phase 1). Vanilla ES modules, no build chain.
 // - Explicit Save/Cancel editing, blur never saves
 // - Keyed incremental refresh (no whole-table rebuild, scroll/focus kept)
 // - Desktop table / phone cards from the same state
