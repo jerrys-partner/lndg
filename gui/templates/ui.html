@@ -1,0 +1,52 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="csrf-token" content="{{ csrf_token }}">
+<meta name="theme-color" content="#0d1117">
+<title>LNDg UI</title>
+<link rel="icon" href="{% static 'favicon.ico' %}">
+<link rel="manifest" href="{% static 'ui/manifest.webmanifest' %}">
+<link rel="apple-touch-icon" href="{% static 'ui/icon-192.png' %}">
+<link rel="stylesheet" href="{% static 'ui/app.css' %}">
+</head>
+<body>
+<div id="mock-banner" hidden>MOCK DATA — demo mode, no real node connected, writes are simulated</div>
+<header id="topbar">
+  <div class="brand">⚡ LNDg <span class="brand-sub">UI</span></div>
+  <div id="status-line" role="status"></div>
+  <a class="old-ui-link" href="/" title="Old UI">Old UI</a>
+</header>
+<nav id="main-nav" aria-label="Main">
+  <a href="#/dashboard" data-route="dashboard">Dashboard</a>
+  <a href="#/channels" data-route="channels">Channels</a>
+  <a href="#/rebalancing" data-route="rebalancing">Rebalancing</a>
+  <a href="#/forwards" data-route="forwards">Forwards</a>
+  <a href="#/balances" data-route="balances">Balances</a>
+</nav>
+<main id="view" tabindex="-1"></main>
+
+<div id="save-bar" hidden role="region" aria-label="Unsaved changes">
+  <div id="save-bar-list"></div>
+  <div id="save-bar-error" role="alert"></div>
+  <div class="save-bar-actions">
+    <button id="save-bar-cancel" type="button">Cancel</button>
+    <button id="save-bar-save" type="button" class="primary">Save</button>
+  </div>
+</div>
+
+<dialog id="confirm-dialog">
+  <h3 id="confirm-title"></h3>
+  <div id="confirm-body"></div>
+  <div class="dialog-actions">
+    <button id="confirm-no" type="button">Cancel</button>
+    <button id="confirm-yes" type="button" class="primary">Confirm</button>
+  </div>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script type="module" src="{% static 'ui/app.js' %}"></script>
+</body>
+</html>
